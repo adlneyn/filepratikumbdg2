@@ -1,0 +1,137 @@
+"""Application entrypoint. MODE replaced per folder in the packaged release."""
+import os
+import traceback
+from pathlib import Path
+from flask import Flask, jsonify, request, send_file
+
+from core import (APP_VERSION, DB, MODEL, MAX_ROWS, PublicError, get_driver,
+                  inspect_schema, generate_cypher, execute_generated,
+                  answer_question, redact)
+
+MODE = 'text2cypher'
+PORT = int(os.getenv('APP_PORT', '5061'))
+ROOT = Path(__file__).parent
+app = Flask(__name__)
+
+FALLBACK = 'Tidak menemukan jawaban yang anda inginkan, silahkan tulis pertanyaan lain.'
+
+if MODE == 'hybrid':
+    from importlib import import_module
+
+    _vector_store = import_module('vector_store')
+    cache_status = _vector_store.cache_status
+    search_vectors = _vector_store.search_vectors
+    build_index = _vector_store.build_index
+
+
+@app.get('/')
+def home():
+    return send_file(ROOT / 'index.html')
+
+
+@app.get('/favicon.ico')
+def favicon():
+    return '', 204
+
+
+@app.get('/api/health')
+def health():
+    return jsonify(ok=True, application='GraphRAG Dinamis', version=APP_VERSION,
+                   mode=MODE, port=PORT, ask_method='POST')
+
+
+@app.get('/api/schema')
+def schema():
+    refresh = request.args.get('refresh', '0') == '1'
+    return jsonify(inspect_schema(refresh=refresh))
+
+
+@app.get('/api/status')
+def status():
+    get_driver().verify_connectivity()
+    graph = inspect_schema()
+    extra = {'vector': cache_status()} if MODE == 'hybrid' else {}
+    return jsonify(neo4j='connected', db=DB, model=MODEL, mode=MODE,
+                   node_labels=len(graph['nodes']), relationship_types=len(graph['relationships']),
+                   **extra)
+
+
+@app.get('/api/ask')
+def ask_get():
+    return jsonify(error='Endpoint ini menerima POST JSON: {"question":"..."}.'), 405
+
+
+@app.post('/api/ask')
+def ask():
+    payload = request.get_json(silent=True) or {}
+    question = str(payload.get('question') or '').strip()
+    if not 3 <= len(question) <= 500:
+        raise PublicError('Pertanyaan harus 3–500 karakter.', 400)
+
+    def fallback():
+        return jsonify(answer=FALLBACK, result_count=0, mode=MODE)
+
+    schema = inspect_schema()
+
+    # Query tidak valid (misal LLM tidak menghasilkan MATCH) = pertanyaan di luar data
+    try:
+        cypher = generate_cypher(question, schema)
+    except PublicError as exc:
+        print('GENERATE GAGAL:', exc, flush=True)
+        if exc.status == 422:
+            return fallback()
+        raise
+    print('CYPHER:', cypher, flush=True)
+
+    try:
+        raw_rows = execute_generated(cypher)
+    except Exception as exc:
+        # One attempt to repair unsupported/syntax Cypher without modifying graph.
+        feedback = f'{type(exc).__name__}: {str(exc)[:260]}'
+        try:
+            cypher = generate_cypher(question, schema, correction=feedback)
+            raw_rows = execute_generated(cypher)
+        except PublicError as pe:
+            print('PERBAIKAN GAGAL:', pe, flush=True)
+            if pe.status == 422:
+                return fallback()
+            raise
+        except Exception as second:
+            print('PERBAIKAN GAGAL:', type(second).__name__, str(second)[:300], flush=True)
+            return fallback()
+
+    rows = redact(raw_rows)
+
+    # Hasil kosong = tidak ada di data
+    if not rows:
+        print('HASIL KOSONG untuk CYPHER:', cypher, flush=True)
+        return fallback()
+
+    vector_rows = []
+    if MODE == 'hybrid':
+        try:
+            vector_rows = search_vectors(question)
+        except Exception as exc:
+            raise PublicError('Vector Search belum siap: '
+                              f'{type(exc).__name__}: {str(exc)[:280]}. '
+                              'Jalankan python buat_embedding.py atau periksa .env.', 503) from exc
+    answer = answer_question(question, cypher, rows, vector_rows)
+    # Cypher dan data mentah sengaja tidak dikirim ke browser.
+    return jsonify(answer=answer, result_count=len(rows), mode=MODE)
+
+
+@app.errorhandler(PublicError)
+def public_error(exc):
+    return jsonify(error=str(exc)), exc.status
+
+
+@app.errorhandler(Exception)
+def unexpected(exc):
+    print('ERROR:', type(exc).__name__, str(exc), flush=True)
+    traceback.print_exc()
+    return jsonify(error=f'Kesalahan server ({type(exc).__name__}). Periksa terminal Flask.'), 500
+
+
+if __name__ == '__main__':
+    print(f'\nGraphRAG Dinamis [{MODE}], port {PORT}, database: {DB}\n', flush=True)
+    app.run(host='127.0.0.1', port=PORT, debug=False)
